@@ -17,7 +17,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
 from .. import fmt
 from ..bridge import check_bridge
-from ..diag import autodiag_footer, chain_check, format_report, run_diagnostics
+from ..diag import autodiag_footer, chain_check, format_report, run_diagnostics, strip_autodiag_footer
 from ..service import ClientService
 from ..xray import XrayError
 from . import keyboards as kb
@@ -461,7 +461,7 @@ async def diag_text(svc: ClientService, socks_url: str | None) -> tuple[str, boo
         svc.s, svc.xray.api, svc.xray, users, socks_url, stability=await svc.stability_check()
     )
     auto = await svc.autodiag_enabled()
-    return format_report(checks, fmt.dt(int(time.time())), svc.s.autodiag_min if auto else None), auto
+    return format_report(checks, fmt.dt(int(time.time())), svc.s.monitor_sec if auto else None), auto
 
 
 @router.message(F.text == kb.BTN_DIAG)
@@ -484,15 +484,13 @@ async def diagnostics_again(cb: CallbackQuery, svc: ClientService, socks_url: st
 async def autodiag_toggle(cb: CallbackQuery, callback_data: kb.SysCb, svc: ClientService) -> None:
     enable = callback_data.action == "autodiag_on"
     await svc.set_autodiag(enable)
-    minutes = svc.s.autodiag_min
+    interval = svc.s.monitor_sec
     # обновляем подпись внизу отчёта без повторного запуска проверок
-    text = cb.message.html_text or ""
-    for m in {minutes, 15}:
-        text = text.replace(autodiag_footer(m), "")
-    text = text.rstrip() + autodiag_footer(minutes if enable else None)
+    text = strip_autodiag_footer(cb.message.html_text or "")
+    text = text.rstrip() + autodiag_footer(interval if enable else None)
     await safe_edit(cb, text, kb.diag_again(enable))
     await cb.answer(
-        f"Автодиагностика включена: проверка каждые {minutes} минут, сообщу о проблемах"
+        f"Автодиагностика включена: проверка {fmt.every(interval)}, сообщу о проблемах и разрывах связи"
         if enable
         else "Автодиагностика отключена",
         show_alert=enable,

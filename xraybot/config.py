@@ -51,9 +51,7 @@ class Settings:
     online_poll_sec: int
     online_window_sec: int
     bot_socks_port: int
-    autodiag_min: int
-    chain_probe_sec: int
-    chain_alert_min_sec: int
+    monitor_sec: int
 
     @classmethod
     def load(cls, env_path: Path | None = None) -> "Settings":
@@ -88,7 +86,6 @@ class Settings:
             online_poll_sec=_int("ONLINE_POLL_SEC", 30),
             online_window_sec=_int("ONLINE_WINDOW_SEC", 120),
             bot_socks_port=_int("BOT_SOCKS_PORT", 10444),
-            autodiag_min=max(1, _int("AUTODIAG_MIN", 15)),
-            chain_probe_sec=max(15, _int("CHAIN_PROBE_SEC", 60)),
-            chain_alert_min_sec=max(0, _int("CHAIN_ALERT_MIN_SEC", 0)),
+            # один фоновый проход: диагностика + проверка цепочки RU -> NL. CHAIN_PROBE_SEC - старое имя
+            monitor_sec=max(15, _int("MONITOR_SEC", _int("CHAIN_PROBE_SEC", 60))),
         )

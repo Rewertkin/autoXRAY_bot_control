@@ -89,6 +89,15 @@ def span(sec: int) -> str:
     return f"{m} мин"
 
 
+def every(sec: int) -> str:
+    """Периодичность: каждую минуту, каждые 2 мин, каждые 30 сек."""
+    if sec == 60:
+        return "каждую минуту"
+    if sec % 60 == 0:
+        return f"каждые {sec // 60} мин"
+    return f"каждые {sec} сек"
+
+
 def bar(used: int, total: int | None, width: int = 10) -> str:
     if not total:
         return ""

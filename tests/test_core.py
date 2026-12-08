@@ -409,6 +409,8 @@ async def test_bot_socks_bypasses_balancer(env):
 
 
 async def test_autodiag_job(env, monkeypatch):
+    import asyncio
+
     from xraybot import jobs as jobs_mod
     from xraybot.diag import FAIL, OK, Check
 
@@ -426,28 +428,37 @@ async def test_autodiag_job(env, monkeypatch):
         async def fake_diag(*args, **kwargs):
             return state["checks"]
 
+        async def flush():
+            await asyncio.gather(*j._alerts)
+
         monkeypatch.setattr(jobs_mod, "run_diagnostics", fake_diag)
         j = Jobs(settings, svc, notify, kb.sync_config, kb.diag_again)
 
         state["checks"] = [Check(FAIL, "DNS", "не резолвится")]
-        await j.autodiag()
+        await j.monitor()
+        await flush()
         assert notes == []  # выключена по умолчанию
 
         await svc.set_autodiag(True)
         assert await svc.autodiag_enabled()
-        await j.autodiag()
-        assert len(notes) == 1 and "нашла проблемы" in notes[0][0] and "каждые 15 минут" in notes[0][0]
-        await j.autodiag()
+        await j.monitor()
+        await flush()
+        assert len(notes) == 1 and "нашла проблемы" in notes[0][0] and "каждую минуту" in notes[0][0]
+        await j.monitor()
+        await flush()
         assert len(notes) == 1  # та же проблема, не спамим
 
         state["checks"] = [Check(FAIL, "DNS", "x"), Check(FAIL, "nginx", "failed")]
-        await j.autodiag()
+        await j.monitor()
+        await flush()
         assert len(notes) == 2  # проблем стало больше
 
         state["checks"] = [Check(OK, "DNS", "ok")]
-        await j.autodiag()
+        await j.monitor()
+        await flush()
         assert "устранены" in notes[-1][0]
-        await j.autodiag()
+        await j.monitor()
+        await flush()
         assert len(notes) == 3
 
         await svc.set_autodiag(False)
@@ -458,14 +469,18 @@ async def test_autodiag_job(env, monkeypatch):
 
 
 async def test_diag_report_footer():
-    from xraybot.diag import OK, Check, autodiag_footer, format_report
+    from xraybot.diag import OK, Check, autodiag_footer, format_report, strip_autodiag_footer
 
     checks = [Check(OK, "xray", "работает")]
-    on = format_report(checks, "20.11 17:30", 15)
+    on = format_report(checks, "20.11 17:30", 60)
     off = format_report(checks, "20.11 17:30", None)
-    assert on.endswith("🔔 Автодиагностика включена (каждые 15 минут)")
+    assert on.endswith("🔔 Автодиагностика включена (каждую минуту)")
     assert "Автодиагностика" not in off
-    assert on.replace(autodiag_footer(15), "") == off
+    assert on.replace(autodiag_footer(60), "") == off
+    assert strip_autodiag_footer(on) == off
+    # подпись из сообщений, отправленных до объединения проходов
+    assert strip_autodiag_footer(off + "\n\n🔔 Автодиагностика включена (каждые 15 минут)") == off
+    assert fmt.every(120) == "каждые 2 мин" and fmt.every(30) == "каждые 30 сек"
     texts = [b.text for row in kb.diag_again(True).inline_keyboard for b in row]
     assert "🔕 Отключить автодиагностику" in texts
     texts = [b.text for row in kb.diag_again(False).inline_keyboard for b in row]
@@ -473,7 +488,7 @@ async def test_diag_report_footer():
 
 
 async def test_chain_stability(env, monkeypatch):
-    from xraybot import jobs as jobs_mod
+    from xraybot import diag as diag_mod
     from xraybot.diag import FAIL, OK, Check
 
     settings, _ = env
@@ -496,7 +511,7 @@ async def test_chain_stability(env, monkeypatch):
         c = await svc.stability_check(t0 + 3 * 3600 + 15 * 60 + 86400 + 7200)
         assert c.status == OK and c.detail.startswith("1 д 2 ч (последний разрыв") and "длился 15 мин" in c.detail
 
-        # фоновая проверка: одиночный сбой с успешным повтором разрывом не считается
+        # одиночный сбой с успешным повтором разрывом не считается
         results = iter([Check(FAIL, "c", "x"), Check(OK, "c", "ok")])
 
         async def flaky(proxy):
@@ -505,11 +520,9 @@ async def test_chain_stability(env, monkeypatch):
         async def no_sleep(_):
             return None
 
-        monkeypatch.setattr(jobs_mod, "chain_check", flaky)
-        monkeypatch.setattr(jobs_mod.asyncio, "sleep", no_sleep)
-        j = Jobs(settings, svc, lambda *a: None, kb.sync_config, socks_url="socks5://127.0.0.1:1")
-        await j.probe_chain()
-        assert (await svc.stability_check()).status == OK
+        monkeypatch.setattr(diag_mod, "chain_check", flaky)
+        monkeypatch.setattr(diag_mod.asyncio, "sleep", no_sleep)
+        assert (await diag_mod.chain_check_retry("socks5://127.0.0.1:1", 5)).status == OK
     finally:
         await svc.geo.close()
         await db.close()
@@ -685,9 +698,9 @@ async def test_chain_outage_verdict(env):
         await db.close()
 
 
-async def test_chain_alerts(env, monkeypatch):
+async def test_monitor_chain(env, monkeypatch):
+    """Один проход: диагностика + цепочка. Разрыв пишется всегда, сообщения - при автодиагностике."""
     import asyncio
-    import dataclasses
 
     from xraybot import jobs as jobs_mod
     from xraybot.diag import FAIL, OK, Check
@@ -700,56 +713,102 @@ async def test_chain_alerts(env, monkeypatch):
     async def notify(text, markup=None):
         sent.append(text)
 
-    chain = {"ok": True}
-    direct_calls = []
+    net = {"chain": True, "direct": True, "other": OK}
+    calls = []
 
-    async def fake_chain(proxy):
-        return Check(OK if chain["ok"] else FAIL, "c", "x")
+    async def fake_diag(settings, api, manager, users, socks_url, stability=None, chain_retry_sec=0, on_chain=None):
+        calls.append(chain_retry_sec)
+        chain = Check(OK if net["chain"] else FAIL, "Цепочка RU → NL", "x")
+        direct = Check(OK if net["direct"] else FAIL, "Интернет с сервера", "x")
+        stab = await on_chain(chain, direct)
+        return [Check(net["other"], "nginx", "x"), chain, direct, stab]
 
-    async def fake_direct():
-        direct_calls.append(1)
-        return Check(OK, "d", "ok")
+    monkeypatch.setattr(jobs_mod, "run_diagnostics", fake_diag)
+    j = Jobs(settings, svc, notify, kb.sync_config, kb.diag_again, socks_url="socks5://127.0.0.1:1")
 
-    real_sleep = asyncio.sleep
+    async def tick():
+        await j.monitor()
+        await asyncio.gather(*j._alerts)
 
-    async def no_sleep(_):
-        await real_sleep(0)
-
-    monkeypatch.setattr(jobs_mod, "chain_check", fake_chain)
-    monkeypatch.setattr(jobs_mod, "direct_check", fake_direct)
-    monkeypatch.setattr(jobs_mod.asyncio, "sleep", no_sleep)
-    j = Jobs(settings, svc, notify, kb.sync_config, socks_url="socks5://127.0.0.1:1")
     try:
         # автодиагностика выключена: разрыв записывается, но сообщений нет
-        await j.probe_chain()
-        chain["ok"] = False
-        await j.probe_chain()
-        chain["ok"] = True
-        await j.probe_chain()
-        await real_sleep(0)
-        assert sent == [] and len(direct_calls) == 1
+        await tick()
+        net["chain"] = False
+        await tick()
+        assert (await svc.stability_check()).status == FAIL
+        net["chain"] = True
+        await tick()
+        assert sent == [] and calls == [5, 5, 5]
+        assert "последний разрыв" in (await svc.stability_check()).detail
 
         await svc.set_autodiag(True)
-        chain["ok"] = False
-        await j.probe_chain()
-        await j.probe_chain()  # разрыв продолжается: второго сообщения нет
-        await real_sleep(0)
-        assert len(sent) == 1 and sent[0].startswith("🔴") and "недоступен NL" in sent[0]
-        chain["ok"] = True
-        await j.probe_chain()
-        await real_sleep(0)
-        assert len(sent) == 2 and sent[1].startswith("🟢") and "меньше минуты" in sent[1]
-        assert "Интернет на RU работал, недоступен NL." in sent[1]
+        net["chain"] = False
+        await tick()
+        await tick()  # разрыв продолжается: второго сообщения нет
+        assert len(sent) == 1 and sent[0].startswith("🔴 <b>Пропала связь RU → NL</b>")
+        assert "недоступен NL" in sent[0] and "каждую минуту" in sent[0]
 
-        # короткие разрывы можно не присылать о восстановлении
-        j.s = dataclasses.replace(j.s, chain_alert_min_sec=600)
-        chain["ok"] = False
-        await j.probe_chain()
-        chain["ok"] = True
-        await j.probe_chain()
-        await real_sleep(0)
-        assert len(sent) == 3 and sent[2].startswith("🔴")
+        # восстановление без других проблем: одно сообщение, а не «🟢» + «✅»
+        net["chain"] = True
+        await tick()
+        assert len(sent) == 2 and sent[1].startswith("🟢") and "меньше минуты" in sent[1]
+        assert "Интернет на RU работал, недоступен NL." in sent[1] and "✅" not in sent[1]
+
+        # пропал весь интернет на RU, а после восстановления остались другие проблемы
+        net["chain"], net["direct"] = False, False
+        await tick()
+        assert "на RU пропадал весь интернет" in sent[2]
+        net["chain"], net["direct"], net["other"] = True, True, FAIL
+        await tick()
+        assert sent[3].startswith("🟢") and "Но остались проблемы" in sent[3] and "На RU пропадал весь интернет." in sent[3]
+        net["other"] = OK
+        await tick()
+        assert "проблемы устранены" in sent[4] and len(sent) == 5
     finally:
         await j.stop()
+        await svc.geo.close()
+        await db.close()
+
+
+async def test_run_diagnostics_chain_retry_and_hook(env, monkeypatch):
+    """Фоновый проход: сбой цепочки перепроверяется, а строка «Без разрывов» берётся из on_chain."""
+    from xraybot import diag
+    from xraybot.diag import FAIL, OK, Check
+
+    settings, _ = env
+    db, config, svc = build(settings)
+    await db.open()
+    try:
+        chain_results = iter([Exception("boom"), ({"ip": "1.2.3.4", "loc": "NL"}, 10.0)])
+
+        async def trace(proxy):
+            if not proxy:
+                return {"ip": "5.6.7.8", "loc": "RU"}, 10.0
+            r = next(chain_results)
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+        sleeps = []
+
+        async def fake_sleep(sec):
+            sleeps.append(sec)
+
+        monkeypatch.setattr(diag, "_trace", trace)
+        monkeypatch.setattr(diag.asyncio, "sleep", fake_sleep)
+        seen = []
+
+        async def on_chain(chain, direct):
+            seen.append((chain.status, direct.status))
+            return Check(FAIL, "Без разрывов", "из on_chain")
+
+        users = await svc.all_managed()
+        checks = await diag.run_diagnostics(
+            settings, svc.xray.api, svc.xray, users, "socks5://127.0.0.1:1", chain_retry_sec=5, on_chain=on_chain
+        )
+        assert sleeps == [5] and seen == [(OK, OK)]
+        stab = [c for c in checks if c.title == "Без разрывов"]
+        assert len(stab) == 1 and stab[0].detail == "из on_chain"
+    finally:
         await svc.geo.close()
         await db.close()
