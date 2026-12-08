@@ -24,6 +24,24 @@ def to_managed(c: Client) -> ManagedUser:
     return ManagedUser(email=c.name, uuid=c.uuid, use_xhttp=c.use_xhttp, use_vision=c.use_vision)
 
 
+# Что было с прямым интернетом на RU, пока не работала цепочка RU -> NL
+VERDICT_TEXT = {
+    "ru_ok": "интернет на RU работал, недоступен NL",
+    "ru_down": "на RU пропадал весь интернет",
+    "ru_partial": "интернет на RU тоже пропадал, но не всё время",
+}
+
+
+@dataclass
+class ChainEvent:
+    """Начало (kind="down") или конец (kind="up") разрыва связи RU -> NL."""
+
+    kind: str
+    start: int
+    end: int | None
+    verdict: str
+
+
 @dataclass
 class ClientStatus:
     online: bool
@@ -58,28 +76,58 @@ class ClientService:
         value = await self.db.meta_get(key)
         return int(value) if value else None
 
-    async def record_chain(self, up: bool, now: int | None = None) -> None:
-        """Результат фоновой проверки цепочки. Хранит начало текущего периода без разрывов и последний разрыв."""
+    async def record_chain(self, up: bool, now: int | None = None, direct_ok: bool | None = None) -> ChainEvent | None:
+        """Результат фоновой проверки цепочки. Хранит начало текущего периода без разрывов и последний разрыв.
+
+        direct_ok - удалась ли в ту же минуту прямая проверка интернета с RU (None, если не проверяли).
+        Возвращает событие, когда разрыв начался или закончился, иначе None.
+        """
         now = now or int(time.time())
         down_since = await self._meta_int("chain_down_since")
         ok_since = await self._meta_int("chain_ok_since")
         if up:
             if down_since:
+                verdict = await self._outage_verdict()
                 await self.db.meta_set("chain_last_outage_start", str(down_since))
                 await self.db.meta_set("chain_last_outage_end", str(now))
+                await self.db.meta_set("chain_last_outage_verdict", verdict)
                 await self.db.meta_set("chain_down_since", "")
                 await self.db.meta_set("chain_ok_since", str(now))
-            elif not ok_since:
+                return ChainEvent("up", down_since, now, verdict)
+            if not ok_since:
                 await self.db.meta_set("chain_ok_since", str(now))
-        elif not down_since:
+            return None
+        if not down_since:
             await self.db.meta_set("chain_down_since", str(now))
             await self.db.meta_set("chain_ok_since", "")
+            await self.db.meta_set("chain_down_direct_ok", "0")
+            await self.db.meta_set("chain_down_direct_fail", "0")
+        if direct_ok is not None:
+            key = "chain_down_direct_ok" if direct_ok else "chain_down_direct_fail"
+            await self.db.meta_set(key, str((await self._meta_int(key) or 0) + 1))
+        if not down_since:
+            return ChainEvent("down", now, None, await self._outage_verdict())
+        return None
+
+    async def _outage_verdict(self) -> str:
+        """Что было с прямым интернетом на RU во время разрыва: ru_ok, ru_down, ru_partial или пусто."""
+        ok = await self._meta_int("chain_down_direct_ok") or 0
+        fail = await self._meta_int("chain_down_direct_fail") or 0
+        if ok and fail:
+            return "ru_partial"
+        if fail:
+            return "ru_down"
+        if ok:
+            return "ru_ok"
+        return ""
 
     async def stability_check(self, now: int | None = None) -> Check:
         now = now or int(time.time())
         down_since = await self._meta_int("chain_down_since")
         if down_since:
-            return Check(FAIL, "Без разрывов", f"связи RU → NL нет с {dt(down_since)} (уже {span(now - down_since)})")
+            detail = f"связи RU → NL нет с {dt(down_since)} (уже {span(now - down_since)})"
+            cause = VERDICT_TEXT.get(await self._outage_verdict())
+            return Check(FAIL, "Без разрывов", detail + (f", {cause}" if cause else ""))
         ok_since = await self._meta_int("chain_ok_since")
         if not ok_since:
             return Check(OK, "Без разрывов", "наблюдение только началось")
@@ -87,7 +135,8 @@ class ClientService:
         start = await self._meta_int("chain_last_outage_start")
         end = await self._meta_int("chain_last_outage_end")
         if start and end:
-            detail += f" (последний разрыв {dt(start)}, длился {span(end - start)})"
+            cause = VERDICT_TEXT.get(await self.db.meta_get("chain_last_outage_verdict") or "")
+            detail += f" (последний разрыв {dt(start)}, длился {span(end - start)}" + (f", {cause}" if cause else "") + ")"
         else:
             detail += " (разрывов не было с начала наблюдения)"
         return Check(OK, "Без разрывов", detail)

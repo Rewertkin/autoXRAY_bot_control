@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import socket
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import httpx
 
+from .fmt import every
 from .xray import run_cmd
 
 OK, WARN, FAIL = "✅", "⚠️", "❌"
@@ -63,6 +66,15 @@ async def chain_check(proxy: str | None) -> Check:
     loc, ip = info.get("loc", "?"), info.get("ip", "?")
     status = OK if loc != "RU" else FAIL
     return Check(status, "Цепочка RU → NL", f"выход {ip} ({loc}), {ms:.0f} мс")
+
+
+async def chain_check_retry(proxy: str | None, retry_sec: float) -> Check:
+    """Проверка цепочки с одним повтором: разрыв засчитывается, только если и повтор не прошёл."""
+    check = await chain_check(proxy)
+    if check.status == FAIL and retry_sec:
+        await asyncio.sleep(retry_sec)
+        check = await chain_check(proxy)
+    return check
 
 
 async def _direct() -> tuple[Check, str | None]:
@@ -121,24 +133,48 @@ def problems_key(checks: list[Check]) -> list[str]:
     return sorted(f"{c.status} {c.title}" for c in checks if c.status != OK)
 
 
-def format_report(checks: list[Check], when: str, autodiag_min: int | None) -> str:
+def format_report(checks: list[Check], when: str, autodiag_sec: int | None) -> str:
     bad = len(problems_key(checks))
     head = "🩺 <b>Диагностика</b>: " + ("всё в порядке" if not bad else f"есть замечания: {bad}")
     text = head + f"\n<i>{when}</i>\n\n" + "\n".join(c.line() for c in checks)
-    return text + autodiag_footer(autodiag_min)
+    return text + autodiag_footer(autodiag_sec)
 
 
-def autodiag_footer(autodiag_min: int | None) -> str:
-    return f"\n\n🔔 Автодиагностика включена (каждые {autodiag_min} минут)" if autodiag_min else ""
+def autodiag_footer(autodiag_sec: int | None) -> str:
+    return f"\n\n🔔 Автодиагностика включена ({every(autodiag_sec)})" if autodiag_sec else ""
+
+
+def strip_autodiag_footer(text: str) -> str:
+    """Убирает подпись об автодиагностике с любым интервалом (в том числе из старых сообщений)."""
+    return re.sub(r"\n*🔔 Автодиагностика включена \([^)]*\)\s*$", "", text)
 
 
 async def run_diagnostics(
-    settings, api, manager, users, socks_url: str | None, stability: Check | None = None
+    settings,
+    api,
+    manager,
+    users,
+    socks_url: str | None,
+    stability: Check | None = None,
+    chain_retry_sec: float = 0,
+    on_chain: Callable[[Check, Check], Awaitable[Check]] | None = None,
 ) -> list[Check]:
+    """Полная диагностика.
+
+    on_chain(цепочка, прямой интернет) вызывается после проверки цепочки и возвращает строку
+    «Без разрывов»: так фоновый проход записывает разрыв и сразу показывает его в отчёте.
+    """
     services = await asyncio.gather(_service("xray"), _service("nginx"), _service("fail2ban", required=False))
     (direct, server_ip), chain, cert, ports, version, api_ok = await asyncio.gather(
-        _direct(), chain_check(socks_url), _cert(settings.cert_path), _ports(), api.version(), api.ping()
+        _direct(),
+        chain_check_retry(socks_url, chain_retry_sec),
+        _cert(settings.cert_path),
+        _ports(),
+        api.version(),
+        api.ping(),
     )
+    if on_chain:
+        stability = await on_chain(chain, direct)
     dns = await _dns(settings.domain, server_ip)
 
     in_sync, why = manager.config_in_sync(users)

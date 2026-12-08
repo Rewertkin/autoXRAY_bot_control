@@ -8,8 +8,8 @@ import time
 from collections.abc import Awaitable, Callable
 
 from . import fmt
-from .diag import OK, chain_check, format_report, problems_key, run_diagnostics
-from .service import ClientService
+from .diag import OK, Check, format_report, problems_key, run_diagnostics
+from .service import VERDICT_TEXT, ChainEvent, ClientService
 from .xray import XrayError
 
 log = logging.getLogger(__name__)
@@ -39,6 +39,7 @@ class Jobs:
         self.diag_keyboard_factory = diag_keyboard_factory
         self.socks_url = socks_url
         self._last_problems: list[str] = []
+        self._alerts: set[asyncio.Task] = set()
 
     def start(self) -> None:
         self._tasks = [
@@ -47,14 +48,14 @@ class Jobs:
             asyncio.create_task(self._loop("expiry", 60, self.expire_guests)),
             asyncio.create_task(self._loop("config", 120, self.check_config)),
             asyncio.create_task(self._loop("cleanup", 24 * 3600, self.db.prune_sessions)),
-            asyncio.create_task(self._loop("chain", self.s.chain_probe_sec, self.probe_chain)),
-            asyncio.create_task(self._loop("autodiag", self.s.autodiag_min * 60, self.autodiag, initial_delay=60)),
+            # после рестарта бота даём Xray немного времени подняться
+            asyncio.create_task(self._loop("monitor", self.s.monitor_sec, self.monitor, initial_delay=30)),
         ]
 
     async def stop(self) -> None:
-        for t in self._tasks:
+        for t in [*self._tasks, *self._alerts]:
             t.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await asyncio.gather(*self._tasks, *self._alerts, return_exceptions=True)
 
     async def _loop(self, name: str, interval: int, fn, initial_delay: int = 0) -> None:
         # автодиагностику не запускаем сразу: после рестарта Xray нужно время подняться
@@ -147,32 +148,63 @@ class Jobs:
                 self.sync_keyboard_factory(),
             )
 
-    async def autodiag(self) -> None:
-        """Фоновая диагностика. Пишет, когда появились или изменились проблемы, и когда всё починилось."""
+    async def monitor(self) -> None:
+        """Фоновый проход: полная диагностика вместе с проверкой цепочки RU -> NL.
+
+        Цепочка проверяется с повтором через 5 секунд; разрыв записывается всегда, даже при
+        выключенной автодиагностике, чтобы строка «Без разрывов» была точной. Пока цепочка
+        не работает, по прямой проверке интернета с RU видно, где разрыв.
+        Сообщения (при включённой автодиагностике): когда появились или изменились проблемы,
+        когда всё починилось, и о восстановлении связи RU -> NL с длительностью разрыва.
+        """
+        users = await self.svc.all_managed()
+        event: ChainEvent | None = None
+
+        async def on_chain(chain: Check, direct: Check) -> Check:
+            nonlocal event
+            if self.socks_url:
+                up = chain.status == OK
+                event = await self.svc.record_chain(up, direct_ok=None if up else direct.status == OK)
+            return await self.svc.stability_check()
+
+        checks = await run_diagnostics(
+            self.s, self.svc.xray.api, self.svc.xray, users, self.socks_url, chain_retry_sec=5, on_chain=on_chain
+        )
         if not await self.svc.autodiag_enabled():
             self._last_problems = []
             return
-        users = await self.svc.all_managed()
-        checks = await run_diagnostics(
-            self.s, self.svc.xray.api, self.svc.xray, users, self.socks_url, stability=await self.svc.stability_check()
-        )
         problems = problems_key(checks)
+        recovered = self._recovery_text(event) if event and event.kind == "up" else ""
         if problems and problems != self._last_problems:
-            text = "🚨 <b>Автодиагностика нашла проблемы</b>\n\n" + format_report(
-                checks, fmt.dt(int(time.time())), self.s.autodiag_min
-            )
+            if event and event.kind == "down":
+                head = "🔴 <b>Пропала связь RU → NL</b>"
+            elif recovered:
+                head = recovered + "\n\n🚨 <b>Но остались проблемы</b>"
+            else:
+                head = "🚨 <b>Автодиагностика нашла проблемы</b>"
+            text = head + "\n\n" + format_report(checks, fmt.dt(int(time.time())), self.s.monitor_sec)
             markup = self.diag_keyboard_factory(True) if self.diag_keyboard_factory else None
-            await self.notify(text, markup)
+            self._send(text, markup)
         elif not problems and self._last_problems:
-            await self.notify("✅ <b>Автодиагностика</b>: проблемы устранены, всё работает.", None)
+            self._send(recovered or "✅ <b>Автодиагностика</b>: проблемы устранены, всё работает.", None)
+        elif recovered:
+            self._send(recovered, None)
         self._last_problems = problems
 
-    async def probe_chain(self) -> None:
-        """Проверка цепочки RU -> NL. Разрыв засчитывается, только если и повторная попытка не прошла."""
-        if not self.socks_url:
-            return
-        check = await chain_check(self.socks_url)
-        if check.status != OK:
-            await asyncio.sleep(5)
-            check = await chain_check(self.socks_url)
-        await self.svc.record_chain(check.status == OK)
+    @staticmethod
+    def _recovery_text(event: ChainEvent) -> str:
+        duration = (event.end or event.start) - event.start
+        text = (
+            "🟢 <b>Связь RU → NL восстановлена</b>\n"
+            f"Разрыв: {fmt.dt(event.start)} - {fmt.dt(event.end)}, "
+            f"длился {fmt.span(duration) if duration >= 60 else 'меньше минуты'}"
+        )
+        cause = VERDICT_TEXT.get(event.verdict)
+        return text + (f"\n{cause[0].upper()}{cause[1:]}." if cause else "")
+
+    def _send(self, text: str, markup) -> None:
+        """Отправка в фоне. Бот ходит в Telegram через ту же цепочку RU -> NL, и при разрыве
+        отправка может висеть до таймаута: проверки из-за этого вставать не должны."""
+        task = asyncio.create_task(self.notify(text, markup))
+        self._alerts.add(task)
+        task.add_done_callback(self._alerts.discard)
