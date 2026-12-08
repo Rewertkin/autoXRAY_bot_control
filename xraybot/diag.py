@@ -73,6 +73,12 @@ async def _direct() -> tuple[Check, str | None]:
     return Check(OK, "Интернет с сервера", f"{info.get('ip', '?')} ({info.get('loc', '?')}), {ms:.0f} мс"), info.get("ip")
 
 
+async def direct_check() -> Check:
+    """Прямой выход в интернет с RU, без цепочки. Нужен, чтобы понять, где именно был разрыв."""
+    check, _ = await _direct()
+    return check
+
+
 async def _cert(path) -> Check:
     if not os.path.exists(path):
         return Check(FAIL, "TLS-сертификат", f"файл {path} не найден")

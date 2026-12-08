@@ -53,6 +53,7 @@ class Settings:
     bot_socks_port: int
     autodiag_min: int
     chain_probe_sec: int
+    chain_alert_min_sec: int
 
     @classmethod
     def load(cls, env_path: Path | None = None) -> "Settings":
@@ -89,4 +90,5 @@ class Settings:
             bot_socks_port=_int("BOT_SOCKS_PORT", 10444),
             autodiag_min=max(1, _int("AUTODIAG_MIN", 15)),
             chain_probe_sec=max(15, _int("CHAIN_PROBE_SEC", 60)),
+            chain_alert_min_sec=max(0, _int("CHAIN_ALERT_MIN_SEC", 0)),
         )

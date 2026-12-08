@@ -8,8 +8,8 @@ import time
 from collections.abc import Awaitable, Callable
 
 from . import fmt
-from .diag import OK, chain_check, format_report, problems_key, run_diagnostics
-from .service import ClientService
+from .diag import OK, chain_check, direct_check, format_report, problems_key, run_diagnostics
+from .service import VERDICT_TEXT, ChainEvent, ClientService
 from .xray import XrayError
 
 log = logging.getLogger(__name__)
@@ -39,6 +39,7 @@ class Jobs:
         self.diag_keyboard_factory = diag_keyboard_factory
         self.socks_url = socks_url
         self._last_problems: list[str] = []
+        self._alerts: set[asyncio.Task] = set()
 
     def start(self) -> None:
         self._tasks = [
@@ -52,9 +53,9 @@ class Jobs:
         ]
 
     async def stop(self) -> None:
-        for t in self._tasks:
+        for t in [*self._tasks, *self._alerts]:
             t.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await asyncio.gather(*self._tasks, *self._alerts, return_exceptions=True)
 
     async def _loop(self, name: str, interval: int, fn, initial_delay: int = 0) -> None:
         # автодиагностику не запускаем сразу: после рестарта Xray нужно время подняться
@@ -168,11 +169,48 @@ class Jobs:
         self._last_problems = problems
 
     async def probe_chain(self) -> None:
-        """Проверка цепочки RU -> NL. Разрыв засчитывается, только если и повторная попытка не прошла."""
+        """Проверка цепочки RU -> NL. Разрыв засчитывается, только если и повторная попытка не прошла.
+
+        Пока цепочка не работает, каждый раз проверяем и прямой интернет с RU, чтобы потом
+        сказать, где был разрыв: на RU пропал весь интернет или недоступен только NL.
+        """
         if not self.socks_url:
             return
         check = await chain_check(self.socks_url)
         if check.status != OK:
             await asyncio.sleep(5)
             check = await chain_check(self.socks_url)
-        await self.svc.record_chain(check.status == OK)
+        up = check.status == OK
+        direct_ok = None if up else (await direct_check()).status == OK
+        event = await self.svc.record_chain(up, direct_ok=direct_ok)
+        if event:
+            await self._chain_alert(event)
+
+    async def _chain_alert(self, event: ChainEvent) -> None:
+        """Сообщение о начале и конце разрыва. Подчиняется переключателю автодиагностики.
+
+        Бот обычно ходит в Telegram через ту же цепочку, поэтому сообщение о начале разрыва
+        часто не доходит. Отправляем его в фоне, чтобы не держать проверки, а главное
+        (время, длительность, где был разрыв) приходит в сообщении о восстановлении.
+        """
+        if not await self.svc.autodiag_enabled():
+            return
+        cause = VERDICT_TEXT.get(event.verdict)
+        if event.kind == "down":
+            text = f"🔴 <b>Пропала связь RU → NL</b> с {fmt.dt(event.start)}"
+            if cause:
+                text += f"\n{cause[0].upper()}{cause[1:]}."
+        else:
+            duration = (event.end or event.start) - event.start
+            if duration < self.s.chain_alert_min_sec:
+                return
+            text = (
+                f"🟢 <b>Связь RU → NL восстановлена</b>\n"
+                f"Разрыв: {fmt.dt(event.start)} - {fmt.dt(event.end)}, "
+                f"длился {fmt.span(duration) if duration >= 60 else 'меньше минуты'}"
+            )
+            if cause:
+                text += f"\n{cause[0].upper()}{cause[1:]}."
+        task = asyncio.create_task(self.notify(text, None))
+        self._alerts.add(task)
+        task.add_done_callback(self._alerts.discard)

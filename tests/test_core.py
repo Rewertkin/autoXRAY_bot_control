@@ -643,3 +643,113 @@ async def test_traffic_summary_all_time(env):
     finally:
         await svc.geo.close()
         await db.close()
+
+
+async def test_chain_outage_verdict(env):
+    from xraybot.diag import FAIL, OK
+
+    settings, _ = env
+    db, config, svc = build(settings)
+    await db.open()
+    try:
+        t0 = 1_700_000_000
+        assert await svc.record_chain(True, t0) is None
+
+        # недоступен только NL: прямой интернет с RU есть
+        ev = await svc.record_chain(False, t0 + 60, direct_ok=True)
+        assert ev.kind == "down" and ev.start == t0 + 60 and ev.verdict == "ru_ok"
+        assert await svc.record_chain(False, t0 + 120, direct_ok=True) is None
+        c = await svc.stability_check(t0 + 150)
+        assert c.status == FAIL and "недоступен NL" in c.detail
+        ev = await svc.record_chain(True, t0 + 360)
+        assert ev.kind == "up" and (ev.start, ev.end) == (t0 + 60, t0 + 360) and ev.verdict == "ru_ok"
+        c = await svc.stability_check(t0 + 400)
+        assert c.status == OK and "длился 5 мин, интернет на RU работал, недоступен NL)" in c.detail
+
+        # пропал весь интернет на RU; счётчики прошлого разрыва не мешают
+        assert (await svc.record_chain(False, t0 + 1000, direct_ok=False)).verdict == "ru_down"
+        assert (await svc.record_chain(True, t0 + 1100)).verdict == "ru_down"
+
+        # частично
+        await svc.record_chain(False, t0 + 2000, direct_ok=False)
+        await svc.record_chain(False, t0 + 2060, direct_ok=True)
+        assert (await svc.record_chain(True, t0 + 2120)).verdict == "ru_partial"
+
+        # без данных о прямой проверке (как до обновления) причина не пишется
+        await svc.record_chain(False, t0 + 3000)
+        ev = await svc.record_chain(True, t0 + 3060)
+        assert ev.verdict == ""
+        assert (await svc.stability_check(t0 + 3100)).detail.endswith("длился 1 мин)")
+    finally:
+        await svc.geo.close()
+        await db.close()
+
+
+async def test_chain_alerts(env, monkeypatch):
+    import asyncio
+    import dataclasses
+
+    from xraybot import jobs as jobs_mod
+    from xraybot.diag import FAIL, OK, Check
+
+    settings, _ = env
+    db, config, svc = build(settings)
+    await db.open()
+    sent: list[str] = []
+
+    async def notify(text, markup=None):
+        sent.append(text)
+
+    chain = {"ok": True}
+    direct_calls = []
+
+    async def fake_chain(proxy):
+        return Check(OK if chain["ok"] else FAIL, "c", "x")
+
+    async def fake_direct():
+        direct_calls.append(1)
+        return Check(OK, "d", "ok")
+
+    real_sleep = asyncio.sleep
+
+    async def no_sleep(_):
+        await real_sleep(0)
+
+    monkeypatch.setattr(jobs_mod, "chain_check", fake_chain)
+    monkeypatch.setattr(jobs_mod, "direct_check", fake_direct)
+    monkeypatch.setattr(jobs_mod.asyncio, "sleep", no_sleep)
+    j = Jobs(settings, svc, notify, kb.sync_config, socks_url="socks5://127.0.0.1:1")
+    try:
+        # автодиагностика выключена: разрыв записывается, но сообщений нет
+        await j.probe_chain()
+        chain["ok"] = False
+        await j.probe_chain()
+        chain["ok"] = True
+        await j.probe_chain()
+        await real_sleep(0)
+        assert sent == [] and len(direct_calls) == 1
+
+        await svc.set_autodiag(True)
+        chain["ok"] = False
+        await j.probe_chain()
+        await j.probe_chain()  # разрыв продолжается: второго сообщения нет
+        await real_sleep(0)
+        assert len(sent) == 1 and sent[0].startswith("🔴") and "недоступен NL" in sent[0]
+        chain["ok"] = True
+        await j.probe_chain()
+        await real_sleep(0)
+        assert len(sent) == 2 and sent[1].startswith("🟢") and "меньше минуты" in sent[1]
+        assert "Интернет на RU работал, недоступен NL." in sent[1]
+
+        # короткие разрывы можно не присылать о восстановлении
+        j.s = dataclasses.replace(j.s, chain_alert_min_sec=600)
+        chain["ok"] = False
+        await j.probe_chain()
+        chain["ok"] = True
+        await j.probe_chain()
+        await real_sleep(0)
+        assert len(sent) == 3 and sent[2].startswith("🔴")
+    finally:
+        await j.stop()
+        await svc.geo.close()
+        await db.close()
