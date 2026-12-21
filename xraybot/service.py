@@ -16,7 +16,7 @@ from .xray import ManagedUser, XrayConfigFile, XrayManager
 
 log = logging.getLogger(__name__)
 
-NAME_RE = re.compile(r"^[0-9A-Za-zА-Яа-яЁё_.\-]{1,32}$")
+NAME_RE = re.compile(r"[0-9A-Za-z_.\-]{1,32}")
 GB = 1024**3
 
 
@@ -146,8 +146,11 @@ class ClientService:
 
     @staticmethod
     def validate_name(name: str) -> str | None:
-        if not NAME_RE.match(name):
-            return "Имя: 1-32 символа, буквы, цифры, точка, дефис или подчёркивание, без пробелов."
+        # проверяется только при создании: уже существующие клиенты с кириллицей продолжают работать
+        if not name.isascii():
+            return "❌ Название клиента должно быть на английском языке."
+        if not NAME_RE.fullmatch(name):
+            return "❌ Название: 1-32 символа, английские буквы, цифры, точка, дефис или подчёркивание, без пробелов."
         return None
 
     async def create(

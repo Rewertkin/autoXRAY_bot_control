@@ -812,3 +812,125 @@ async def test_run_diagnostics_chain_retry_and_hook(env, monkeypatch):
     finally:
         await svc.geo.close()
         await db.close()
+
+
+# ---------------------------------------------------------------- имя, хранение и выгрузка трафика
+
+
+class _State:
+    def __init__(self):
+        self.state = self.data = None
+
+    async def set_state(self, s):
+        self.state = s
+
+    async def update_data(self, **kw):
+        self.data = kw
+
+    async def clear(self):
+        self.state = None
+
+
+class _Msg:
+    def __init__(self, text=""):
+        self.text, self.sent, self.docs = text, [], []
+
+    async def answer(self, text, **kw):
+        self.sent.append((text, kw.get("reply_markup")))
+
+    async def answer_document(self, doc, **kw):
+        self.docs.append(doc)
+
+
+class _Cb:
+    def __init__(self):
+        self.message, self.alerts = _Msg(), []
+
+    async def answer(self, text=None, show_alert=False):
+        self.alerts.append((text, show_alert))
+
+
+async def test_name_must_be_english(env):
+    from xraybot.bot import handlers
+
+    settings, _ = env
+    db, _, svc = build(settings)
+    await db.open()
+    try:
+        for bad in ("мама", "phoneя", "手机", "josé", "phone📱"):
+            msg, state = _Msg(bad), _State()
+            await handlers.new_name(msg, state, svc)
+            assert "на английском" in msg.sent[0][0] and "ещё раз" in msg.sent[0][0]
+            assert state.state is None and state.data is None  # остаёмся на вводе имени
+        for bad in ("my phone", "a" * 33, "a/b"):
+            assert "1-32 символа" in svc.validate_name(bad)
+        msg, state = _Msg("My_phone-1.x"), _State()
+        await handlers.new_name(msg, state, svc)
+        assert state.state == handlers.NewClient.wizard and state.data["name"] == "My_phone-1.x"
+    finally:
+        await svc.geo.close()
+        await db.close()
+
+
+async def test_traffic_kept_732_days(env):
+    settings, _ = env
+    db, _, svc = build(settings)
+    await db.open()
+    try:
+        # клиент со старым именем на кириллице продолжает работать
+        c = await db.add_client("мама", new_uuid(), "permanent", None, None, True, False)
+        start = fmt.retention_start(732)
+        assert round((fmt.local_midnight() - start) / 86400) == 731  # вместе с сегодняшним 732 дня
+        await db.add_traffic({c.id: (1, 0)}, start - 1)
+        await db.add_traffic({c.id: (10, 0)}, start)
+        await db.add_traffic({c.id: (100, 0)}, int(time.time()))
+        await Jobs(settings, svc, lambda *a: None, kb.sync_config).cleanup()
+        assert await db.traffic_total(c.id) == (110, 0)
+    finally:
+        await svc.geo.close()
+        await db.close()
+
+
+async def test_traffic_csv(env):
+    from datetime import datetime
+
+    from xraybot.bot import handlers
+
+    settings, _ = env
+    db, _, svc = build(settings)
+    await db.open()
+    try:
+        cb = _Cb()
+        await handlers.traffic_export(cb, svc)
+        assert cb.alerts[0][1] is True and not cb.message.docs
+
+        mb = 1024**2
+        a = await db.add_client("a", new_uuid(), "permanent", None, None, True, False)
+        b = await db.add_client("b", new_uuid(), "permanent", None, None, True, False)
+        today = fmt.local_midnight()
+        # соседние часы по разные стороны местной полуночи попадают в разные дни
+        await db.add_traffic({a.id: (3 * mb, 5 * mb)}, today - 3600)
+        await db.add_traffic({a.id: (mb * 4 // 10, 10 * mb), b.id: (0, mb)}, today)
+        await db.add_traffic({a.id: (mb * 4 // 10, 0)}, today + 3600)
+        await db.add_traffic({a.id: (0, 99 * mb)}, fmt.retention_start(732) - 1)
+
+        msg = _Msg()
+        await handlers.traffic(msg, _State(), svc)
+        [[button]] = msg.sent[0][1].inline_keyboard
+        assert "Выгрузить csv за два года" in button.text
+
+        cb = _Cb()
+        await handlers.traffic_export(cb, svc)
+        [doc] = cb.message.docs
+        d0, d1 = (datetime.fromtimestamp(t, fmt.tz()).strftime("%Y-%m-%d") for t in (today - 3600, today))
+        assert doc.filename == f"traffic_{d1}.csv"
+        assert doc.data.startswith(b"\xef\xbb\xbf")
+        assert doc.data.decode("utf-8-sig").splitlines() == [
+            "date;client;up_mb;down_mb;total_mb",
+            f"{d0};a;3;5;8",
+            f"{d1};a;1;10;11",
+            f"{d1};b;0;1;1",
+        ]
+    finally:
+        await svc.geo.close()
+        await db.close()
