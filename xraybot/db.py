@@ -9,6 +9,7 @@ from pathlib import Path
 import aiosqlite
 
 PERIOD_SEC = 30 * 24 * 3600  # лимит трафика считается периодами по 30 дней от даты создания
+TRAFFIC_KEEP_DAYS = 732  # сколько календарных дней хранится трафик
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -241,6 +242,19 @@ class Database:
         ) as cur:
             rows = await cur.fetchall()
         return {r[0]: int(r[1]) for r in rows}
+
+    async def traffic_rows_since(self, since: int) -> list[tuple[str, int, int, int]]:
+        """Почасовые строки всех клиентов: (имя, час, up, down)."""
+        async with self.db.execute(
+            "SELECT c.name, t.hour, t.up, t.down FROM traffic t JOIN clients c ON c.id = t.client_id"
+            " WHERE t.hour >= ?",
+            (since - since % 3600,),
+        ) as cur:
+            return [tuple(r) for r in await cur.fetchall()]
+
+    async def prune_traffic(self, before: int) -> None:
+        await self.db.execute("DELETE FROM traffic WHERE hour < ?", (before - before % 3600,))
+        await self.db.commit()
 
     async def period_usage(self, client: Client, now: int | None = None) -> int:
         start, _ = client.period_bounds(now)

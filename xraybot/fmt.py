@@ -24,6 +24,12 @@ def local_midnight(ts: int | None = None) -> int:
     return int(dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
 
 
+def retention_start(days: int, ts: int | None = None) -> int:
+    """Полночь самого раннего дня из последних days календарных дней (сегодня включительно)."""
+    today = datetime.fromtimestamp(local_midnight(ts), _TZ)
+    return int((today - timedelta(days=days - 1)).timestamp())
+
+
 def size(n: int | None) -> str:
     if n is None:
         return "∞"
@@ -40,6 +46,11 @@ def dt(ts: int | None, with_year: bool = False) -> str:
         return "-"
     fmt = "%d.%m.%Y %H:%M" if with_year else "%d.%m %H:%M"
     return datetime.fromtimestamp(ts, _TZ).strftime(fmt)
+
+
+def day_iso(ts: int) -> str:
+    """Дата в часовом поясе бота: 2026-12-21."""
+    return datetime.fromtimestamp(ts, _TZ).strftime("%Y-%m-%d")
 
 
 def ago(ts: int | None) -> str:

@@ -8,6 +8,7 @@ import time
 from collections.abc import Awaitable, Callable
 
 from . import fmt
+from .db import TRAFFIC_KEEP_DAYS
 from .diag import OK, Check, format_report, problems_key, run_diagnostics
 from .service import VERDICT_TEXT, ChainEvent, ClientService
 from .xray import XrayError
@@ -47,7 +48,7 @@ class Jobs:
             asyncio.create_task(self._loop("online", self.s.online_poll_sec, self.poll_online)),
             asyncio.create_task(self._loop("expiry", 60, self.expire_guests)),
             asyncio.create_task(self._loop("config", 120, self.check_config)),
-            asyncio.create_task(self._loop("cleanup", 24 * 3600, self.db.prune_sessions)),
+            asyncio.create_task(self._loop("cleanup", 24 * 3600, self.cleanup)),
             # после рестарта бота даём Xray немного времени подняться
             asyncio.create_task(self._loop("monitor", self.s.monitor_sec, self.monitor, initial_delay=30)),
         ]
@@ -68,6 +69,10 @@ class Jobs:
             except Exception:  # noqa: BLE001 - задача не должна умирать из-за единичной ошибки
                 log.exception("job %s failed", name)
             await asyncio.sleep(interval)
+
+    async def cleanup(self) -> None:
+        await self.db.prune_sessions()
+        await self.db.prune_traffic(fmt.retention_start(TRAFFIC_KEEP_DAYS))
 
     async def poll_traffic(self) -> None:
         try:
