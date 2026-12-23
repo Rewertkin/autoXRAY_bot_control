@@ -48,6 +48,11 @@ def dt(ts: int | None, with_year: bool = False) -> str:
     return datetime.fromtimestamp(ts, _TZ).strftime(fmt)
 
 
+def keep_period(days: int) -> str:
+    """Срок хранения для подписей: «за два года» или «за 90 дн.»."""
+    return "за два года" if days in (730, 731, 732) else f"за {days} дн."
+
+
 def day_iso(ts: int) -> str:
     """Дата в часовом поясе бота: 2026-12-21."""
     return datetime.fromtimestamp(ts, _TZ).strftime("%Y-%m-%d")

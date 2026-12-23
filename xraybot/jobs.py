@@ -8,7 +8,6 @@ import time
 from collections.abc import Awaitable, Callable
 
 from . import fmt
-from .db import TRAFFIC_KEEP_DAYS
 from .diag import OK, Check, format_report, problems_key, run_diagnostics
 from .service import VERDICT_TEXT, ChainEvent, ClientService
 from .xray import XrayError
@@ -72,7 +71,7 @@ class Jobs:
 
     async def cleanup(self) -> None:
         await self.db.prune_sessions()
-        await self.db.prune_traffic(fmt.retention_start(TRAFFIC_KEEP_DAYS))
+        await self.db.prune_traffic(fmt.retention_start(self.s.traffic_keep_days))
 
     async def poll_traffic(self) -> None:
         try:

@@ -52,6 +52,7 @@ class Settings:
     online_window_sec: int
     bot_socks_port: int
     monitor_sec: int
+    traffic_keep_days: int
 
     @classmethod
     def load(cls, env_path: Path | None = None) -> "Settings":
@@ -88,4 +89,6 @@ class Settings:
             bot_socks_port=_int("BOT_SOCKS_PORT", 10444),
             # один фоновый проход: диагностика + проверка цепочки RU -> NL. CHAIN_PROBE_SEC - старое имя
             monitor_sec=max(15, _int("MONITOR_SEC", _int("CHAIN_PROBE_SEC", 60))),
+            # меньше 31 дня нельзя: иначе удалится трафик текущего 30-дневного периода и собьётся лимит
+            traffic_keep_days=min(36500, max(31, _int("TRAFFIC_KEEP_DAYS", 732))),
         )

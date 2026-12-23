@@ -9,7 +9,6 @@ from pathlib import Path
 import aiosqlite
 
 PERIOD_SEC = 30 * 24 * 3600  # лимит трафика считается периодами по 30 дней от даты создания
-TRAFFIC_KEEP_DAYS = 732  # сколько календарных дней хранится трафик
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;

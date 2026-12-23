@@ -934,3 +934,36 @@ async def test_traffic_csv(env):
     finally:
         await svc.geo.close()
         await db.close()
+
+
+async def test_traffic_keep_days_setting(env, monkeypatch, tmp_path):
+    from xraybot.bot import handlers
+    from xraybot.config import Settings
+
+    settings, _ = env
+    assert settings.traffic_keep_days == 732
+    for raw, want in (("", 732), ("90", 90), ("0", 31), ("-5", 31), ("99999999", 36500)):
+        monkeypatch.setenv("TRAFFIC_KEEP_DAYS", raw)
+        settings = Settings.load(tmp_path / "missing.env")
+        assert settings.traffic_keep_days == want
+        fmt.retention_start(settings.traffic_keep_days)
+
+    monkeypatch.setenv("TRAFFIC_KEEP_DAYS", "90")
+    db, _, svc = build(Settings.load(tmp_path / "missing.env"))
+    await db.open()
+    try:
+        c = await db.add_client("a", new_uuid(), "permanent", None, None, True, False)
+        start, mb = fmt.retention_start(90), 1024**2
+        await db.add_traffic({c.id: (mb, 0)}, start - 1)
+        await db.add_traffic({c.id: (2 * mb, 0)}, start)
+        msg = _Msg()
+        await handlers.traffic(msg, _State(), svc)
+        assert msg.sent[0][1].inline_keyboard[0][0].text == "📄 Выгрузить csv за 90 дн."
+        cb = _Cb()
+        await handlers.traffic_export(cb, svc)
+        assert len(cb.message.docs[0].data.decode("utf-8-sig").splitlines()) == 2
+        await Jobs(svc.s, svc, lambda *a: None, kb.sync_config).cleanup()
+        assert await db.traffic_total(c.id) == (2 * mb, 0)
+    finally:
+        await svc.geo.close()
+        await db.close()
