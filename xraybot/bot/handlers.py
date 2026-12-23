@@ -18,7 +18,6 @@ from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
 from .. import fmt
 from ..bridge import check_bridge
-from ..db import TRAFFIC_KEEP_DAYS
 from ..diag import autodiag_footer, chain_check, format_report, run_diagnostics, strip_autodiag_footer
 from ..export import traffic_csv
 from ..service import ClientService
@@ -455,12 +454,13 @@ async def traffic(message: Message, state: FSMContext, svc: ClientService) -> No
             f"   сегодня {fmt.size(today.get(c.id, 0))} · период {period}\n"
             f"   всего {fmt.size(total)}"
         )
-    await message.answer("\n".join(lines), reply_markup=kb.traffic_export())
+    await message.answer("\n".join(lines), reply_markup=kb.traffic_export(fmt.keep_period(svc.s.traffic_keep_days)))
 
 
 @router.callback_query(kb.SysCb.filter(F.action == "traffic_csv"))
 async def traffic_export(cb: CallbackQuery, svc: ClientService) -> None:
-    rows = await svc.db.traffic_rows_since(fmt.retention_start(TRAFFIC_KEEP_DAYS))
+    keep_days = svc.s.traffic_keep_days
+    rows = await svc.db.traffic_rows_since(fmt.retention_start(keep_days))
     if not rows:
         await cb.answer("Данных по трафику пока нет.", show_alert=True)
         return
@@ -468,7 +468,8 @@ async def traffic_export(cb: CallbackQuery, svc: ClientService) -> None:
     data = await asyncio.to_thread(traffic_csv, rows)
     today = fmt.day_iso(int(time.time()))
     await cb.message.answer_document(
-        BufferedInputFile(data, filename=f"traffic_{today}.csv"), caption="📄 Трафик по дням за два года, в МБ"
+        BufferedInputFile(data, filename=f"traffic_{today}.csv"),
+        caption=f"📄 Трафик по дням {fmt.keep_period(keep_days)}, в МБ",
     )
 
 

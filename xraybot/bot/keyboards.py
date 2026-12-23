@@ -168,9 +168,9 @@ def diag_again(autodiag: bool) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def traffic_export() -> InlineKeyboardMarkup:
+def traffic_export(period: str) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.button(text="📄 Выгрузить csv за два года", callback_data=SysCb(action="traffic_csv"))
+    kb.button(text=f"📄 Выгрузить csv {period}", callback_data=SysCb(action="traffic_csv"))
     return kb.as_markup()
 
 
